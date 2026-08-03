@@ -7862,10 +7862,10 @@ def _codex_device_code_login() -> Dict[str, Any]:
     issuer = "https://auth.openai.com"
     client_id = CODEX_OAUTH_CLIENT_ID
 
-    # Step 1: Request device code. OpenAI's auth endpoint rate-limits this
-    # request (HTTP 429) when login is attempted too often from the same
-    # IP/account — retry with capped backoff (honoring ``Retry-After``)
-    # before surfacing a clear, actionable message instead of a bare status.
+    # Step 1: Request device code. OpenAI can rate-limit this request (429),
+    # and proxy/edge routes occasionally return a transient 403 before a
+    # subsequent request succeeds. Retry both with capped backoff before
+    # surfacing an actionable error.
     resp = None
     max_attempts = 4
     for attempt in range(1, max_attempts + 1):
@@ -7874,7 +7874,11 @@ def _codex_device_code_login() -> Dict[str, Any]:
                 resp = client.post(
                     f"{issuer}/api/accounts/deviceauth/usercode",
                     json={"client_id": client_id},
-                    headers={"Content-Type": "application/json"},
+                    headers={
+                        "Accept": "application/json",
+                        "Content-Type": "application/json",
+                        "User-Agent": CODEX_OAUTH_USER_AGENT,
+                    },
                 )
         except Exception as exc:
             raise AuthError(
@@ -7882,7 +7886,7 @@ def _codex_device_code_login() -> Dict[str, Any]:
                 provider="openai-codex", code="device_code_request_failed",
             )
 
-        if resp.status_code != 429:
+        if resp.status_code not in {403, 429}:
             break
 
         if attempt < max_attempts:
@@ -7893,10 +7897,16 @@ def _codex_device_code_login() -> Dict[str, Any]:
             # server-provided Retry-After when present.
             delay = retry_after if retry_after is not None else 2 ** attempt
             delay = max(1, min(int(delay), 60))
-            print(
-                "OpenAI is rate-limiting login requests "
-                f"(429); retrying in {delay}s..."
-            )
+            if resp.status_code == 429:
+                print(
+                    "OpenAI is rate-limiting login requests "
+                    f"(429); retrying in {delay}s..."
+                )
+            else:
+                print(
+                    "OpenAI temporarily denied the device-code request "
+                    f"(403); retrying in {delay}s..."
+                )
             _time.sleep(delay)
 
     if resp is not None and resp.status_code == 429:
@@ -7911,6 +7921,14 @@ def _codex_device_code_login() -> Dict[str, Any]:
             "This is a temporary throttle on OpenAI's side, not a credential "
             f"problem.{wait_hint}",
             provider="openai-codex", code=CODEX_RATE_LIMITED_CODE,
+        )
+
+    if resp is not None and resp.status_code == 403:
+        raise AuthError(
+            "OpenAI denied the Codex device-code request (HTTP 403) after retries. "
+            "The current proxy or network egress may be temporarily restricted; "
+            "try again later or use a different network/proxy.",
+            provider="openai-codex", code="device_code_request_forbidden",
         )
 
     if resp is None or resp.status_code != 200:

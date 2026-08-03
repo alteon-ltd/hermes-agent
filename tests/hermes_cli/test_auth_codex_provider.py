@@ -611,3 +611,24 @@ def _patch_httpx_post(monkeypatch, responses):
 
 
 
+def test_device_code_login_retries_on_403_then_succeeds(monkeypatch):
+    """A transient edge/proxy 403 on device-code creation is retried."""
+    from hermes_cli import auth as auth_mod
+
+    sleeps = []
+    monkeypatch.setattr("time.sleep", lambda s: sleeps.append(s))
+    _patch_httpx_post(
+        monkeypatch,
+        [
+            _FakeResp(403),
+            _FakeResp(200, {"user_code": "ABCD", "device_auth_id": "dev-1", "interval": "5"}),
+            _FakeResp(200, {"authorization_code": "auth-code", "code_verifier": "verifier"}),
+            _FakeResp(200, {"access_token": "at", "refresh_token": "rt", "expires_in": 3600}),
+        ],
+    )
+
+    creds = auth_mod._codex_device_code_login()
+
+    assert creds["tokens"]["access_token"] == "at"
+    assert 2 in sleeps
+
